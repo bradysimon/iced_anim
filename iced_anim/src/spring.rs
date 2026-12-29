@@ -23,6 +23,9 @@ pub const ESPILON: f32 = 0.005;
 /// redraws, causing the next update to have a much larger duration than the last one.
 pub const MAX_DURATION: Duration = Duration::from_millis(33);
 
+/// Bound the work per frame even for arbitrarily short custom responses.
+const MAX_SUBSTEPS: u32 = 16;
+
 /// A representation of a spring animation that interpolates between values.
 ///
 /// You can use this alongside the `Animation` widget to animate changes to your UI
@@ -161,34 +164,44 @@ where
         let dt = now.duration_since(self.last_update).min(MAX_DURATION);
         self.last_update = now;
 
-        // End the animation if the spring is near the target wiht low velocity.
+        // End the animation if the spring is near the target with low velocity.
         if self.is_near_end() {
             self.settle();
             return;
         }
 
-        // Still animating, so calculate the new velocity and update the values.
-        let velocity: Vec<f32> = self
+        let dt = dt.as_secs_f32();
+        let stiffness = self.motion.applied_stiffness();
+        let damping = self.motion.applied_damping();
+
+        // Even MAX_DURATION can be unstable for fast springs. Keep each
+        // semi-implicit Euler step h small enough that h * sqrt(k) <= 0.5
+        // and h * damping <= 1, so drag alone cannot reverse the velocity.
+        let step_rate = (2.0 * stiffness.sqrt()).max(damping);
+        let steps = (dt * step_rate).ceil().max(1.0);
+        let step = dt / steps;
+
+        // Cap the work after computing h so the cap never enlarges a step.
+        let steps = (steps as u32).min(MAX_SUBSTEPS);
+
+        // Accumulate each component's offset locally so extra steps don't
+        // allocate distance vectors or repeatedly update the animated value.
+        let mut components = self
             .target
             .distance_to(&self.value)
             .into_iter()
-            .zip(self.velocity.iter().copied())
-            .map(|(d, v)| self.new_velocity(d, v, dt.as_secs_f32()))
-            .collect();
+            .zip(&mut self.velocity)
+            .map(|(distance, velocity)| {
+                let mut offset = 0.0;
+                for _ in 0..steps {
+                    let acceleration = (distance - offset) * stiffness - *velocity * damping;
+                    *velocity += acceleration * step;
+                    offset += *velocity * step;
+                }
+                offset
+            });
 
-        self.velocity.clone_from(&velocity);
-        let mut components = velocity.iter().map(|v| v * dt.as_secs_f32());
         self.value.update(&mut components);
-    }
-
-    /// Gets the new velocity of the spring given the `displacement` and `velocity`.
-    fn new_velocity(&self, displacement: f32, velocity: f32, dt: f32) -> f32 {
-        let spring: f32 = displacement * self.motion.applied_stiffness();
-        let damping = -self.motion.applied_damping() * velocity;
-
-        let acceleration = spring + damping;
-
-        velocity + acceleration * dt
     }
 
     /// Interrupts the existing animation and starts a new one with the `new_target`.
@@ -266,6 +279,47 @@ mod tests {
     #[test]
     fn max_duration_time() {
         assert_eq!(MAX_DURATION, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn fast_smooth_springs_settle_without_overshooting() {
+        for motion in [
+            Motion::SMOOTH.very_quick(),
+            Motion::SMOOTH.with_duration(Duration::from_millis(150)),
+            Motion::SMOOTH.with_duration(Duration::from_millis(1)),
+            Motion::SMOOTH.very_quick().with_damping(3.0),
+        ] {
+            let mut spring = Spring::new(1.0_f32).with_motion(motion).to(0.0);
+            let mut now = spring.last_update();
+
+            for _ in 0..30 {
+                let previous = *spring.value();
+                now += MAX_DURATION;
+                spring.tick(now);
+                assert!((0.0..=previous).contains(spring.value()), "{spring:?}");
+            }
+
+            assert_eq!(spring.value(), spring.target());
+            assert!(!spring.has_energy());
+        }
+    }
+
+    #[test]
+    fn a_long_pause_advances_by_one_capped_frame() {
+        let mut spring = Spring::new(1.0_f32)
+            .with_motion(Motion::SMOOTH.very_quick())
+            .to(0.0);
+        let mut paused = spring.clone();
+        let start = spring.last_update();
+        let resume = start + Duration::from_secs(1);
+
+        spring.tick(start + MAX_DURATION);
+        paused.tick(resume);
+
+        assert!(0.0 < *paused.value() && *paused.value() < 1.0);
+        assert_eq!(paused.value(), spring.value());
+        assert_eq!(paused.velocity, spring.velocity);
+        assert_eq!(paused.last_update(), resume);
     }
 
     /// Initial springs should have no energy.
