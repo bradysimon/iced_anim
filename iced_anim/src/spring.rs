@@ -23,9 +23,6 @@ pub const ESPILON: f32 = 0.005;
 /// redraws, causing the next update to have a much larger duration than the last one.
 pub const MAX_DURATION: Duration = Duration::from_millis(33);
 
-/// Bound the work per frame even for arbitrarily short custom responses.
-const MAX_SUBSTEPS: u32 = 16;
-
 /// A representation of a spring animation that interpolates between values.
 ///
 /// You can use this alongside the `Animation` widget to animate changes to your UI
@@ -153,7 +150,7 @@ where
     }
 
     /// Updates the spring's value based on the elapsed time since the last update.
-    /// The spring will automatically reach its target when the remaining time reaches zero.
+    /// The spring settles when it is close to the target and moving slowly.
     /// This function will do nothing if the spring has no energy.
     pub fn tick(&mut self, now: Instant) {
         // Don't attempt to update anything if the spring has no energy.
@@ -170,38 +167,16 @@ where
             return;
         }
 
-        let dt = dt.as_secs_f32();
-        let stiffness = self.motion.applied_stiffness();
-        let damping = self.motion.applied_damping();
+        let step = Step::new(self.motion, dt);
+        let mut offsets = self.target.distance_to(&self.value);
+        offsets.truncate(self.velocity.len());
+        self.velocity.truncate(offsets.len());
 
-        // Even MAX_DURATION can be unstable for fast springs. Keep each
-        // semi-implicit Euler step h small enough that h * sqrt(k) <= 0.5
-        // and h * damping <= 1, so drag alone cannot reverse the velocity.
-        let step_rate = (2.0 * stiffness.sqrt()).max(damping);
-        let steps = (dt * step_rate).ceil().max(1.0);
-        let step = dt / steps;
+        for (offset, velocity) in offsets.iter_mut().zip(&mut self.velocity) {
+            (*offset, *velocity) = step.advance(*offset, *velocity);
+        }
 
-        // Cap the work after computing h so the cap never enlarges a step.
-        let steps = (steps as u32).min(MAX_SUBSTEPS);
-
-        // Accumulate each component's offset locally so extra steps don't
-        // allocate distance vectors or repeatedly update the animated value.
-        let mut components = self
-            .target
-            .distance_to(&self.value)
-            .into_iter()
-            .zip(&mut self.velocity)
-            .map(|(distance, velocity)| {
-                let mut offset = 0.0;
-                for _ in 0..steps {
-                    let acceleration = (distance - offset) * stiffness - *velocity * damping;
-                    *velocity += acceleration * step;
-                    offset += *velocity * step;
-                }
-                offset
-            });
-
-        self.value.update(&mut components);
+        self.value.update(&mut offsets.into_iter());
     }
 
     /// Interrupts the existing animation and starts a new one with the `new_target`.
@@ -269,6 +244,82 @@ where
     }
 }
 
+/// Maps distance to the target and current velocity to an offset and a new
+/// velocity over one spring update.
+struct Step {
+    offset: Coefficients,
+    velocity: Coefficients,
+}
+
+impl Step {
+    fn new(motion: Motion, dt: Duration) -> Self {
+        let time = dt.as_secs_f64();
+        let omega = std::f64::consts::TAU / motion.duration().as_secs_f64();
+        let ratio = f64::from(motion.damping());
+        let decay = ratio * omega;
+        let magnitude = ratio.abs();
+
+        let (cosine, sine) = if magnitude < 1.0 {
+            let frequency = omega * ((1.0 - magnitude) * (1.0 + magnitude)).sqrt();
+            let envelope = (-decay * time).exp();
+            let (sin, cos) = (frequency * time).sin_cos();
+            (envelope * cos, envelope * sin / frequency)
+        } else if magnitude == 1.0 {
+            let envelope = (-decay * time).exp();
+            (envelope, envelope * time)
+        } else {
+            let spread = ((magnitude - 1.0) * (magnitude + 1.0)).sqrt();
+            let root = magnitude + spread;
+            let (upper, lower) = if ratio > 0.0 {
+                (-omega / root, -omega * root)
+            } else {
+                (omega * root, omega / root)
+            };
+            let gap = upper - lower;
+            let envelope = (upper * time).exp();
+            let difference = (-gap * time).exp_m1();
+            (
+                envelope * (1.0 + 0.5 * difference),
+                -envelope * difference / gap,
+            )
+        };
+
+        Self {
+            offset: Coefficients {
+                distance: 1.0 - (cosine + decay * sine),
+                velocity: sine,
+            },
+            velocity: Coefficients {
+                distance: omega * omega * sine,
+                velocity: cosine - decay * sine,
+            },
+        }
+    }
+
+    fn advance(&self, distance: f32, velocity: f32) -> (f32, f32) {
+        let distance = f64::from(distance);
+        let velocity = f64::from(velocity);
+        (
+            self.offset.evaluate(distance, velocity) as f32,
+            self.velocity.evaluate(distance, velocity) as f32,
+        )
+    }
+}
+
+/// Weights for computing either the position offset or the next velocity.
+struct Coefficients {
+    /// Weight applied to the signed distance from the current value to the target.
+    distance: f64,
+    /// Weight applied to the current velocity.
+    velocity: f64,
+}
+
+impl Coefficients {
+    fn evaluate(&self, distance: f64, velocity: f64) -> f64 {
+        self.distance * distance + self.velocity * velocity
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -305,6 +356,45 @@ mod tests {
     }
 
     #[test]
+    fn a_spring_advances_equally_when_elapsed_time_is_split() {
+        for damping in [0.0, 0.7, 1.0, 3.0] {
+            let mut single = Spring::new(1.0_f32)
+                .with_motion(Motion::SMOOTH.very_quick().with_damping(damping))
+                .to(0.0)
+                .with_velocity(vec![2.0]);
+            let mut split = single.clone();
+            let mut now = single.last_update();
+
+            single.tick(now + MAX_DURATION);
+            for millis in [7, 8, 7, 11] {
+                now += Duration::from_millis(millis);
+                split.tick(now);
+            }
+
+            assert!((single.value() - split.value()).abs() < 1e-6);
+            assert!((single.velocity[0] - split.velocity[0]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_lightly_damped_spring_decays_at_mixed_frame_intervals() {
+        let mut spring = Spring::new(1.0_f32)
+            .with_motion(Motion::SMOOTH.very_quick().with_damping(0.005))
+            .to(0.0);
+        let mut now = spring.last_update();
+
+        for _ in 0..240 {
+            for millis in [7, 7, 7, 7, 7, 7, 8] {
+                now += Duration::from_millis(millis);
+                spring.tick(now);
+                assert!(spring.value().abs() <= 1.0, "{spring:?}");
+            }
+        }
+
+        assert!(spring.value().abs() < 0.05, "{spring:?}");
+    }
+
+    #[test]
     fn a_long_pause_advances_by_one_capped_frame() {
         let mut spring = Spring::new(1.0_f32)
             .with_motion(Motion::SMOOTH.very_quick())
@@ -316,7 +406,9 @@ mod tests {
         spring.tick(start + MAX_DURATION);
         paused.tick(resume);
 
-        assert!(0.0 < *paused.value() && *paused.value() < 1.0);
+        let phase = std::f32::consts::TAU * MAX_DURATION.as_secs_f32() / 0.1;
+        let expected = (1.0 + phase) * (-phase).exp();
+        assert!((paused.value() - expected).abs() < 1e-6);
         assert_eq!(paused.value(), spring.value());
         assert_eq!(paused.velocity, spring.velocity);
         assert_eq!(paused.last_update(), resume);
